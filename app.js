@@ -25,22 +25,29 @@ const userRouter = require("./routes/user.js");
 const hasValidAtlasUrl = Boolean(process.env.ATLASDB_URL && !process.env.ATLASDB_URL.includes("<username>"));
 const dbUrl = hasValidAtlasUrl ? process.env.ATLASDB_URL : "mongodb://localhost:27017/stayhive";
 
-// Database connection with retry logic
-let dbConnected = false;
+// Database connection with cached in-flight promise for serverless cold starts
+let connectPromise = null;
 async function connectDb() {
-    if (mongoose.connection.readyState >= 1) {
-        dbConnected = true;
+    if (mongoose.connection.readyState === 1) {
         return;
     }
-    try {
-        await mongoose.connect(dbUrl, { serverSelectionTimeoutMS: 5000 });
-        dbConnected = true;
-        console.log("connected to Db");
-    } catch (err) {
-        dbConnected = false;
-        console.error("DB connection failed:", err.message);
-        throw err;
+    if (!connectPromise) {
+        const pending = mongoose.connection.readyState === 2
+            ? mongoose.connection.asPromise()
+            : mongoose.connect(dbUrl, { serverSelectionTimeoutMS: 5000 });
+        connectPromise = pending
+            .then(() => {
+                console.log("connected to Db");
+            })
+            .catch((err) => {
+                console.error("DB connection failed:", err.message);
+                throw err;
+            })
+            .finally(() => {
+                connectPromise = null;
+            });
     }
+    await connectPromise;
 }
 // Attempt initial connection (non-blocking)
 connectDb().catch(() => {});
@@ -105,6 +112,11 @@ if (hasValidAtlasUrl) {
         },
         touchAfter: 24 * 3600,
     });
+    if (store.collectionP && typeof store.collectionP.catch === "function") {
+        store.collectionP.catch((e) => {
+            console.log("SESSION STORE INIT ERROR", e.message);
+        });
+    }
     store.on("error", function (e) {
         console.log("SESSION STORE ERROR", e);
     });
